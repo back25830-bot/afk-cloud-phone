@@ -1,1 +1,24 @@
-
+import 'dotenv/config';
+import express from 'express';
+import cors from 'cors';
+import { Pool } from 'pg';
+import { rateLimit } from 'express-rate-limit';
+import { createHash, randomBytes, randomInt } from 'node:crypto';
+for (const k of ['DATABASE_URL','TOKEN_PEPPER']) if (!process.env[k]) throw new Error(`Missing ${k}`);
+const db = new Pool({connectionString:process.env.DATABASE_URL, ssl:process.env.NODE_ENV==='production'?{rejectUnauthorized:true}:undefined});
+const app=express(); app.use(express.json({limit:'8kb'}));
+const origins=(process.env.ALLOWED_ORIGINS||'').split(',').map(x=>x.trim()).filter(Boolean);
+app.use(cors({origin(o,cb){if(!o||origins.includes(o)) return cb(null,true); cb(new Error('Origin not allowed'));}}));
+app.use('/api',rateLimit({windowMs:15*60*1000,limit:30,standardHeaders:true,legacyHeaders:false}));
+const hash=s=>createHash('sha256').update(`${process.env.TOKEN_PEPPER}:${s}`).digest('hex');
+const makeToken=()=>randomBytes(32).toString('base64url');
+const bearer=req=>(req.headers.authorization||'').replace(/^Bearer\s+/i,'');
+async function lookup(col,value){if(!['dashboard_token_hash','device_token_hash'].includes(col)||!value)return null;const r=await db.query(`SELECT * FROM devices WHERE ${col}=$1 LIMIT 1`,[hash(value)]);return r.rows[0]||null;}
+app.get('/health',(_q,s)=>s.json({ok:true}));
+app.post('/api/pair/start',async(_q,s,n)=>{try{const code=String(randomInt(0,1e8)).padStart(8,'0'),dash=makeToken(),expires=new Date(Date.now()+300000);const r=await db.query('INSERT INTO devices(pairing_code_hash,pairing_expires_at,dashboard_token_hash) VALUES($1,$2,$3) RETURNING id',[hash(code),expires,hash(dash)]);s.json({deviceId:r.rows[0].id,pairingCode:code,dashboardToken:dash,expiresAt:expires.toISOString()});}catch(e){n(e);}});
+app.post('/api/pair/claim',async(req,s,n)=>{try{const code=String(req.body?.pairingCode||'');if(!/^\d{8}$/.test(code))return s.status(400).json({error:'Enter the 8-digit code.'});const deviceToken=makeToken();const r=await db.query(`UPDATE devices SET device_token_hash=$1,paired_at=NOW(),pairing_code_hash=NULL,pairing_expires_at=NULL,updated_at=NOW() WHERE pairing_code_hash=$2 AND pairing_expires_at>NOW() AND paired_at IS NULL RETURNING id`,[hash(deviceToken),hash(code)]);if(!r.rowCount)return s.status(404).json({error:'Code invalid, expired, or already used.'});s.json({deviceId:r.rows[0].id,deviceToken});}catch(e){n(e);}});
+app.post('/api/status',async(req,s,n)=>{try{const d=await lookup('device_token_hash',bearer(req));if(!d)return s.status(401).json({error:'Invalid device token.'});const {batteryPercent,wifiConnected,charging}=req.body||{};if(!Number.isInteger(batteryPercent)||batteryPercent<0||batteryPercent>100||typeof wifiConnected!=='boolean'||typeof charging!=='boolean')return s.status(400).json({error:'Invalid status payload.'});await db.query('UPDATE devices SET battery_percent=$1,wifi_connected=$2,charging=$3,last_seen_at=NOW(),updated_at=NOW() WHERE id=$4',[batteryPercent,wifiConnected,charging,d.id]);s.json({ok:true});}catch(e){n(e);}});
+app.get('/api/status',async(req,s,n)=>{try{const d=await lookup('dashboard_token_hash',bearer(req));if(!d)return s.status(401).json({error:'Invalid dashboard token.'});s.json({paired:!!d.paired_at,connected:!!d.last_seen_at&&Date.now()-new Date(d.last_seen_at).getTime()<150000,batteryPercent:d.battery_percent,wifiConnected:d.wifi_connected,charging:d.charging,lastSeenAt:d.last_seen_at});}catch(e){n(e);}});
+app.delete('/api/pair',async(req,s,n)=>{try{const d=await lookup('dashboard_token_hash',bearer(req));if(!d)return s.status(401).json({error:'Invalid dashboard token.'});await db.query('DELETE FROM devices WHERE id=$1',[d.id]);s.json({ok:true});}catch(e){n(e);}});
+app.use((e,_q,s,_n)=>{console.error(e);s.status(500).json({error:'Server error.'});});
+app.listen(Number(process.env.PORT||8080),()=>console.log('AFK Cloud Phone API ready'));
