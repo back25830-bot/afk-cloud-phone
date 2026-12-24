@@ -1,0 +1,5 @@
+const API=(import.meta.env.VITE_API_BASE_URL as string|undefined)?.replace(/\/$/,'');
+function base(){if(!API||!API.startsWith('https://'))throw new Error('Set VITE_API_BASE_URL to your HTTPS API URL.');return API;}
+export async function startPairing(){const r=await fetch(`${base()}/api/pair/start`,{method:'POST'}),d=await r.json();if(!r.ok)throw new Error(d.error||'Pairing failed');sessionStorage.setItem('afk_dashboard_token',d.dashboardToken);return d as {deviceId:string;pairingCode:string;dashboardToken:string;expiresAt:string};}
+export async function getDeviceStatus(){const t=sessionStorage.getItem('afk_dashboard_token');if(!t)throw new Error('Start pairing first.');const r=await fetch(`${base()}/api/status`,{headers:{Authorization:`Bearer ${t}`}}),d=await r.json();if(!r.ok)throw new Error(d.error||'Status request failed');return d;}
+export async function unpairDevice(){const t=sessionStorage.getItem('afk_dashboard_token');if(!t)return;const r=await fetch(`${base()}/api/pair`,{method:'DELETE',headers:{Authorization:`Bearer ${t}`}});if(!r.ok)throw new Error('Unpair failed');sessionStorage.removeItem('afk_dashboard_token');}
